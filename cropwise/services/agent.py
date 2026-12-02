@@ -5,7 +5,7 @@ knowledge base, or a tool that queried live data. Both are cited. When neither c
 question it says so — it never fills the gap from the model's own memory, because a wrong
 fertiliser dose costs a farmer a season.
 
-Without `OPENROUTER_API_KEY` the whole pipeline still runs and returns an extractive answer
+Without `OPENROUTER_API_KEY` (an OpenRouter or Google AI Studio key) the whole pipeline still runs and returns an extractive answer
 built from the retrieved passages, labelled MOCK. That keeps the app demonstrable and the
 evaluation runnable without a paid key.
 """
@@ -21,10 +21,9 @@ from typing import AsyncIterator, Callable
 import httpx
 from sqlalchemy.orm import Session
 
-from . import cropplan, guardrails, lookup, mandi, market, rag, stores
+from . import cropplan, guardrails, llm, lookup, mandi, market, rag, stores
 from .predictor import recommend
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 DISEASE_WORDS = re.compile(
     r"\b(disease|sick|spot|spots|blight|blast|rust|mildew|scab|curl|rot|greening|yellow\w*|wilt\w*|"
     r"fung\w*|virus|pest|infect\w*|lesion\w*|spray\w*|leaf|leaves|patch\w*|dying|dry(ing)?)\b"
@@ -234,7 +233,7 @@ async def run_tool(name: str, args: dict, db: Session | None) -> ToolCall:
 
 
 def configured() -> bool:
-    return bool(os.environ.get("OPENROUTER_API_KEY"))
+    return llm.configured()
 
 
 async def ask_model(system: str, user: str, model: str | None = None, max_tokens: int = 10) -> str:
@@ -246,11 +245,7 @@ async def ask_model(system: str, user: str, model: str | None = None, max_tokens
         "temperature": 0,
     }
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        response = await client.post(
-            OPENROUTER_URL,
-            json=payload,
-            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
-        )
+        response = await client.post(llm.chat_url(), json=llm.prepare(payload), headers=llm.headers())
     response.raise_for_status()
     return response.json()["choices"][0]["message"]["content"]
 
@@ -356,7 +351,7 @@ def extractive_answer(question: str, hits: list, header: str | None = None) -> A
 
 
 async def _stream_completion(messages: list[dict], tools: bool) -> AsyncIterator[dict]:
-    """Stream one OpenRouter completion, yielding {'delta'|'tool_calls'|'usage'} events."""
+    """Stream one chat completion (OpenRouter or Gemini), yielding {'delta'|'tool_calls'|'usage'} events."""
     payload = {
         "model": DEFAULT_MODEL,
         "messages": messages,
@@ -368,13 +363,10 @@ async def _stream_completion(messages: list[dict], tools: bool) -> AsyncIterator
         payload["tools"] = TOOL_SCHEMA
         payload["tool_choice"] = "auto"
 
-    headers = {
-        "Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}",
-        "X-Title": "CropWise KrishiMitra",
-    }
+    headers = llm.headers("CropWise KrishiMitra")
     pending: dict[int, dict] = {}
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        async with client.stream("POST", OPENROUTER_URL, json=payload, headers=headers) as response:
+        async with client.stream("POST", llm.chat_url(), json=llm.prepare(payload), headers=headers) as response:
             response.raise_for_status()
             async for line in response.aiter_lines():
                 if not line.startswith("data: "):
@@ -393,15 +385,21 @@ async def _stream_completion(messages: list[dict], tools: bool) -> AsyncIterator
                     if text := delta.get("content"):
                         yield {"delta": text}
                     for call in delta.get("tool_calls") or []:
-                        slot = pending.setdefault(
-                            call.get("index", 0), {"name": "", "arguments": ""}
-                        )
+                        # OpenRouter numbers streamed calls with "index"; Gemini sends each call
+                        # whole with its own "id" and no index.
+                        key = call["index"] if "index" in call else call.get("id") or len(pending)
+                        slot = pending.setdefault(key, {"name": "", "arguments": "", "id": None})
+                        slot["id"] = slot["id"] or call.get("id")
+                        if extra := call.get("extra_content"):  # Gemini's thought_signature
+                            slot["extra_content"] = extra
                         function = call.get("function", {})
                         slot["name"] += function.get("name") or ""
                         slot["arguments"] += function.get("arguments") or ""
                     if choice.get("finish_reason") == "tool_calls" and pending:
                         yield {"tool_calls": list(pending.values())}
                         pending = {}
+    if pending:  # Gemini can end a tool-call turn with finish_reason "stop"
+        yield {"tool_calls": list(pending.values())}
 
 
 async def answer(
@@ -509,9 +507,11 @@ async def answer(
                     "content": None,
                     "tool_calls": [
                         {
-                            "id": f"call_{i}",
+                            "id": c.get("id") or f"call_{i}",
                             "type": "function",
                             "function": {"name": c["name"], "arguments": c["arguments"] or "{}"},
+                            # Gemini needs its thought_signature echoed back with the call.
+                            **({"extra_content": c["extra_content"]} if c.get("extra_content") else {}),
                         }
                         for i, c in enumerate(calls_this_round)
                     ],
@@ -531,7 +531,8 @@ async def answer(
                 messages.append(
                     {
                         "role": "tool",
-                        "tool_call_id": f"call_{i}",
+                        "tool_call_id": call.get("id") or f"call_{i}",
+                        "name": call["name"],
                         "content": json.dumps(executed.result or {"error": executed.error}, default=str)[:4000],
                     }
                 )

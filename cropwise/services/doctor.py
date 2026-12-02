@@ -39,12 +39,11 @@ from typing import Awaitable, Callable, Literal
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from . import guardrails, rag
+from . import guardrails, llm, rag
 
 log = logging.getLogger("cropwise.doctor")
 
 KB_DIR = pathlib.Path(__file__).resolve().parents[2] / "data" / "kb"
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 VISION_MODEL = os.environ.get("VISION_MODEL", "google/gemini-2.5-flash-lite")
 TIMEOUT = httpx.Timeout(45.0, connect=10.0)
 MIN_CONFIDENCE = 0.6
@@ -169,8 +168,7 @@ async def openrouter_classifier(image: bytes, mime: str, crop_hint: str) -> str:
     }
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
         response = await client.post(
-            OPENROUTER_URL, json=payload,
-            headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+            llm.chat_url(), json=llm.prepare(payload), headers=llm.headers(),
         )
     response.raise_for_status()
     body = response.json()
@@ -253,7 +251,7 @@ async def write_treatment(condition: Condition, hits: list, language: str) -> tu
             ("When to get help:", section(body, "When to get help")),
         ) if text
     ) or hits[0].chunk.text
-    if not os.environ.get("OPENROUTER_API_KEY"):
+    if not llm.configured():
         return extractive, False
 
     system = (
@@ -267,11 +265,11 @@ async def write_treatment(condition: Condition, hits: list, language: str) -> tu
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             response = await client.post(
-                OPENROUTER_URL,
-                json={"model": os.environ.get("LLM_MODEL", VISION_MODEL),
-                      "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-                      "max_tokens": 400, "temperature": 0.2},
-                headers={"Authorization": f"Bearer {os.environ['OPENROUTER_API_KEY']}"},
+                llm.chat_url(),
+                json=llm.prepare({"model": os.environ.get("LLM_MODEL", VISION_MODEL),
+                                  "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                  "max_tokens": 400, "temperature": 0.2}),
+                headers=llm.headers(),
             )
         response.raise_for_status()
         text = (response.json()["choices"][0]["message"]["content"] or "").strip()
@@ -316,7 +314,7 @@ async def diagnose(
     step("intake", "accepted", bytes=len(image), mime=mime)
 
     # -- 1. classify --------------------------------------------------------
-    is_mock = classifier is None and not os.environ.get("OPENROUTER_API_KEY")
+    is_mock = classifier is None and not llm.configured()
     if is_mock:
         if not demo_condition:
             step("classify", "skipped", reason="no vision model key configured")
