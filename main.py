@@ -7,15 +7,41 @@ server-rendered pages, so the farmer-facing site keeps working while the React f
 from __future__ import annotations
 
 import os
+import pathlib
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 
-from cropwise import __version__
-from cropwise.database import init_db
-from cropwise.visitor import COOKIE_MAX_AGE, COOKIE_NAME, _new_id
-from cropwise.routers import api, assistant, doctor, pages, spa
+def load_local_env() -> None:
+    """Read KEY=value lines from `.env` and `.env.local` next to this file, for local runs.
+
+    Vercel sets its variables itself and ships neither file. Anything already in the
+    environment wins, so a real variable is never overridden by a file."""
+    root = pathlib.Path(__file__).resolve().parent
+    for name in (".env", ".env.local"):
+        path = root / name
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.removeprefix("export ").split("=", 1)
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            if key and value:
+                os.environ.setdefault(key, value)
+
+
+load_local_env()  # before the app modules read their settings
+
+from fastapi import FastAPI  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+
+from cropwise import __version__  # noqa: E402
+from cropwise.database import init_db  # noqa: E402
+from cropwise.visitor import COOKIE_MAX_AGE, COOKIE_NAME, _new_id  # noqa: E402
+from cropwise.routers import api, assistant, doctor, pages, spa  # noqa: E402
 
 app = FastAPI(
     title="CropWise API",

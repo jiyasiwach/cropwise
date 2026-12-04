@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { Camera, Hand, ImagePlus, Leaf, RotateCcw, ShieldCheck, Sun } from 'lucide-react'
+import { Camera, Circle, Hand, ImagePlus, Leaf, RotateCcw, ShieldCheck, Sun, Upload, X } from 'lucide-react'
 import { api, ApiError, type Condition, type DoctorResult } from '../lib/api'
 import { usePrefs } from '../lib/prefs'
 import { Stepper } from '../components/charts'
@@ -8,7 +8,7 @@ import { Button, Card, Chip, CROPS, cropName, ErrorBox, HelplineButton, ListenBu
 
 
 /** Shrink in the browser: ≤1024 px JPEG keeps uploads small on 2G and far under the 4.5 MB limit. */
-function shrink(file: File): Promise<Blob> {
+function shrink(file: Blob): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const img = new Image()
     img.onload = () => {
@@ -23,6 +23,30 @@ function shrink(file: File): Promise<Blob> {
     img.onerror = () => reject(new Error('That file is not a photo this browser can open.'))
     img.src = URL.createObjectURL(file)
   })
+}
+
+/** The live camera needs a secure page (https or localhost) and a browser that has getUserMedia. */
+const liveCameraAvailable = () => typeof window !== 'undefined' && window.isSecureContext && !!navigator.mediaDevices?.getUserMedia
+
+function cameraProblem(e: unknown): string {
+  const name = (e as DOMException)?.name
+  if (name === 'NotAllowedError' || name === 'SecurityError')
+    return 'The camera is blocked for this site. Allow it from the camera icon in the address bar (or System Settings → Privacy → Camera), then try again — or upload a photo instead.'
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No camera was found on this device. Upload a photo instead.'
+  if (name === 'NotReadableError' || name === 'AbortError') return 'The camera is busy in another app (a video call?). Close it and try again, or upload a photo.'
+  return 'Could not start the camera. Upload a photo instead.'
+}
+
+/** One still from the live video, at most 1024 px on the long side, as JPEG. */
+function grab(video: HTMLVideoElement): Promise<Blob> {
+  const scale = Math.min(1, 1024 / Math.max(video.videoWidth, video.videoHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.round(video.videoWidth * scale)
+  canvas.height = Math.round(video.videoHeight * scale)
+  canvas.getContext('2d')!.drawImage(video, 0, 0, canvas.width, canvas.height)
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Could not take the photo. Try again.'))), 'image/jpeg', 0.85),
+  )
 }
 
 const VERDICT: Record<DoctorResult['status'], { label: string; tone: 'good' | 'warn' | 'bad' }> = {
@@ -80,22 +104,81 @@ export default function Doctor() {
   const [error, setError] = useState<string | null>(null)
   const [conditions, setConditions] = useState<Condition[]>([])
   const [demo, setDemo] = useState('')
-  const input = useRef<HTMLInputElement>(null)
+  const [stream, setStream] = useState<MediaStream | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [ready, setReady] = useState(false)
+  const upload = useRef<HTMLInputElement>(null)
+  const snap = useRef<HTMLInputElement>(null)
+  const video = useRef<HTMLVideoElement>(null)
   const resultRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     api.conditions().then(setConditions).catch(() => {})
   }, [])
   useEffect(() => () => void (preview && URL.revokeObjectURL(preview)), [preview])
+  // Show the live feed once the <video> exists; turn the camera off when it closes or the page goes.
+  useEffect(() => {
+    const el = video.current
+    if (!stream || !el) return
+    el.srcObject = stream
+    el.play().catch(() => {})
+    return () => {
+      stream.getTracks().forEach((t) => t.stop())
+      el.srcObject = null
+    }
+  }, [stream])
+
+  const show = (blob: Blob) => {
+    setPhoto(blob)
+    setPreview(URL.createObjectURL(blob))
+  }
 
   const choose = async (file?: File) => {
     if (!file) return
     setError(null)
     setResult(null)
     try {
-      const blob = await shrink(file)
-      setPhoto(blob)
-      setPreview(URL.createObjectURL(blob))
+      show(await shrink(file))
+    } catch (e) {
+      setError((e as Error).message)
+    }
+  }
+
+  // Clear the input after reading it, so choosing the same file again still fires.
+  const pick = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    choose(file)
+  }
+
+  const openCamera = async () => {
+    setError(null)
+    // Phones on a plain-http address cannot use the live camera; their own camera app can still take it.
+    if (!liveCameraAvailable()) return snap.current?.click()
+    setStarting(true)
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false,
+      })
+      setReady(false)
+      setStream(s)
+    } catch (e) {
+      setError(cameraProblem(e))
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const closeCamera = () => setStream(null)
+
+  const takePhoto = async () => {
+    if (!video.current || !ready) return
+    try {
+      const blob = await grab(video.current)
+      setResult(null)
+      show(blob)
+      closeCamera()
     } catch (e) {
       setError((e as Error).message)
     }
@@ -124,31 +207,60 @@ export default function Doctor() {
       <PageTitle photo="doctor" title="Crop Doctor" subtitle="Photograph one sick leaf. You get the likely problem, how sure it is, and what to do — only from cited sources. When it is not sure, it says so." />
 
       <Card>
-        <input ref={input} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => choose(e.target.files?.[0])} />
-        <button
-          type="button"
-          onClick={() => input.current?.click()}
+        <input ref={upload} type="file" accept="image/*" className="hidden" onChange={pick} />
+        <input ref={snap} type="file" accept="image/*" capture="environment" className="hidden" onChange={pick} />
+        <div
           className={cx(
-            'group flex w-full flex-col items-center justify-center gap-3 rounded-[1.4rem] border-2 border-dashed border-clay/40 bg-clay-soft/50 p-5 text-center transition hover:border-clay hover:bg-clay-soft/80',
-            preview ? 'min-h-0' : 'min-h-60',
+            'flex w-full flex-col items-center justify-center gap-3 rounded-[1.4rem] border-2 border-dashed border-clay/40 bg-clay-soft/50 p-5 text-center',
+            preview || stream ? 'min-h-0' : 'min-h-60',
           )}
         >
-          {preview ? (
+          {stream ? (
+            <>
+              <div className="relative w-full max-w-xl overflow-hidden rounded-xl bg-black">
+                <video ref={video} playsInline muted onLoadedMetadata={() => setReady(true)} className="max-h-[60vh] w-full object-contain" aria-label="Live camera" />
+                <span className="pointer-events-none absolute inset-[12%] rounded-2xl border-2 border-white/70" aria-hidden />
+                {!ready && <span className="absolute inset-0 grid place-items-center text-sm text-white/80">Starting camera…</span>}
+              </div>
+              <p className="text-sm text-ink/75">Fit one leaf inside the frame, then take the photo.</p>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button onClick={takePhoto} disabled={!ready} className="h-12 px-6 text-lg">
+                  <Circle className="size-5 fill-current" aria-hidden /> Take photo
+                </Button>
+                <Button variant="secondary" onClick={closeCamera} className="h-12">
+                  <X className="size-4" aria-hidden /> Cancel
+                </Button>
+              </div>
+            </>
+          ) : preview ? (
             <>
               <img src={preview} alt="Your leaf photo" className="max-h-72 rounded-xl object-contain" />
-              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-leaf">
-                <RotateCcw className="size-4" aria-hidden /> Change photo
-              </span>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button variant="secondary" onClick={openCamera} busy={starting}>
+                  <RotateCcw className="size-4" aria-hidden /> Retake
+                </Button>
+                <Button variant="ghost" onClick={() => upload.current?.click()}>
+                  <Upload className="size-4" aria-hidden /> Choose another photo
+                </Button>
+              </div>
             </>
           ) : (
             <>
-              <span className="relative">
+              <button type="button" onClick={openCamera} className="group relative" aria-label="Open camera">
                 <span className="absolute inset-0 animate-ping rounded-full bg-clay/20 [animation-duration:2.4s]" aria-hidden />
                 <span className="relative grid size-16 place-items-center rounded-full bg-clay text-white shadow-card transition group-hover:scale-105">
                   <Camera className="size-8" aria-hidden />
                 </span>
-              </span>
+              </button>
               <span className="font-display text-[1.35rem] font-bold text-ink">Take or choose a photo</span>
+              <div className="flex flex-wrap justify-center gap-2">
+                <Button onClick={openCamera} busy={starting}>
+                  <Camera className="size-4" aria-hidden /> Open camera
+                </Button>
+                <Button variant="secondary" onClick={() => upload.current?.click()}>
+                  <Upload className="size-4" aria-hidden /> Upload a photo
+                </Button>
+              </div>
               <span className="grid w-full max-w-md grid-cols-3 gap-2 pt-1 text-xs text-ink/75">
                 {[
                   { icon: Leaf, t: 'One leaf fills the frame' },
@@ -163,7 +275,7 @@ export default function Doctor() {
               </span>
             </>
           )}
-        </button>
+        </div>
 
         <div className="mt-4 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end">
           <label className="block" htmlFor="crop">
@@ -231,7 +343,7 @@ export default function Doctor() {
             <Card className="border-amber/50 bg-amber-soft">
               <SectionTitle>Demo mode</SectionTitle>
               <p className="text-sm text-amber-ink">
-                No vision model key is set on this server, so the photo was not analysed. Choose a condition to play the classifier — every later step (safety check, source, advice) runs for real.
+                No vision model key is set on this server, so the photo was not analysed. To analyse real photos, put a free Google AI Studio key in the server's <code>.env</code> as <code>GEMINI_API_KEY=…</code> and restart it. Until then, choose a condition to play the classifier — every later step (safety check, source, advice) runs for real.
               </p>
               <div className="mt-3 flex flex-col gap-2 sm:flex-row">
                 <select value={demo} onChange={(e) => setDemo(e.target.value)} className={cx(inputCls, 'flex-1')} aria-label="Demo condition">

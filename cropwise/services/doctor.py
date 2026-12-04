@@ -403,5 +403,5 @@ async def diagnose(
         treatment,
         [{"title": condition.title, "source": condition.source, "doc": condition.doc}],
         is_mock=is_mock,
-        model=None if is_mock else VISION_MODEL,
+        model=None if is_mock else llm.model_id(VISION_MODEL),
     ))
