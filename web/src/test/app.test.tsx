@@ -30,12 +30,22 @@ describe('API client', () => {
     await expect(api.predict({} as never)).rejects.toThrow('Please check the values you entered.')
   })
 
-  it('says "offline" when the network is unreachable', async () => {
+  it('says "offline" only when the device is offline', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))))
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
     const error = await api.history().catch((e) => e)
+    online.mockRestore()
     expect(error).toBeInstanceOf(ApiError)
     expect(error.status).toBe(0)
     expect(error.message).toMatch(/offline/)
+  })
+
+  it('says the local server is not answering when online on localhost', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new TypeError('Failed to fetch'))))
+    const error = await api.history().catch((e) => e)
+    expect(error.status).toBe(0)
+    expect(error.message).toMatch(/server on this computer is not answering/)
+    expect(error.message).not.toMatch(/offline/)
   })
 
   it('never sends empty query parameters', async () => {

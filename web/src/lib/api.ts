@@ -10,12 +10,22 @@ export class ApiError extends Error {
   }
 }
 
+/** Why a request never got an answer. The offline copy of the app still opens when the server is
+ * down, so "offline" is only true when the device itself says so. */
+function unreachable(): string {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false)
+    return 'You seem to be offline. Check your connection and try again.'
+  if (typeof location !== 'undefined' && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname))
+    return `The CropWise server on this computer is not answering (port ${location.port || 80}). Start it again — ./.venv/bin/uvicorn main:app --port ${location.port || 8000} — then reload this page and try again.`
+  return 'Could not reach CropWise just now. Check your connection and try again in a moment.'
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(path, { credentials: 'same-origin', ...init })
   } catch {
-    throw new ApiError(0, 'You seem to be offline. Check your connection and try again.')
+    throw new ApiError(0, unreachable())
   }
   const text = await response.text()
   let body: unknown = null
